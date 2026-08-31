@@ -6,11 +6,15 @@
 package io.debezium.connector.postgresql.transforms.timescaledb;
 
 import java.io.IOException;
+import java.net.SocketException;
 import java.sql.SQLException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTransientException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
+import org.apache.kafka.connect.errors.RetriableException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -96,7 +100,47 @@ public class QueryInformationSchemaMetadata extends AbstractTimescaleDbMetadata 
             });
         }
         catch (SQLException e) {
+            if (isRetriable(e)) {
+                // Drop the (likely-broken) connection so the next retry attempt opens a fresh one
+                // instead of failing again against the same dead socket.
+                try {
+                    connection.reconnect();
+                }
+                catch (SQLException reconnectError) {
+                    // Best-effort: if reconnect itself fails, propagate the original failure.
+                    LOGGER.debug("Failed to reconnect after a retriable TimescaleDB metadata error", reconnectError);
+                }
+                throw new RetriableException("Failed to read TimescaleDB metadata", e);
+            }
             throw new DebeziumException("Failed to read TimescaleDB metadata", e);
         }
+    }
+
+    /**
+     * Determines whether the given throwable represents a transient condition (network blip, lost
+     * connection, broken socket, recoverable backend state) that Kafka Connect's
+     * {@code RetryWithToleranceOperator} should retry, as opposed to a permanent failure such as a
+     * SQL syntax error or unknown table that should go straight to the DLQ.
+     *
+     * <p>The cause chain is walked because the JDBC driver typically wraps the underlying network
+     * exception (e.g. {@link SocketException}) inside a {@link SQLException} (often a
+     * {@code PSQLException} with the message "An I/O error occurred while sending to the
+     * backend").</p>
+     */
+    static boolean isRetriable(Throwable throwable) {
+        Throwable current = throwable;
+        while (current != null) {
+            if (current instanceof SQLTransientException
+                    || current instanceof SQLRecoverableException) {
+                return true;
+            }
+            // Network-level failures (socket reset, broken pipe, EOF, connect timeout) are reported
+            // by the Postgres JDBC driver as SocketException wrapped inside the SQLException.
+            if (current instanceof SocketException) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 }
